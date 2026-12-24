@@ -1,0 +1,1275 @@
+local Menu = getgenv().ItemMenu or {}
+getgenv().ItemMenu = Menu
+Menu.abortKey = Menu.abortKey or Enum.KeyCode.P
+Menu.aborted = false
+
+local QUEUE_FILE = "dupe_queue.json"
+local STATE_FILE = "dupe_state.json"
+local ABORT_FILE = "dupe_abort.flag"
+local SCRIPT_FILE = "dupe.lua"
+
+local function clearTable(t)
+    for k in pairs(t) do
+        t[k] = nil
+    end
+end
+
+local function setAbortFlag(val)
+    Menu.aborted = val and true or false
+    if writefile and delfile and isfile then
+        if Menu.aborted then
+            pcall(writefile, ABORT_FILE, "1")
+        elseif isfile(ABORT_FILE) then
+            pcall(delfile, ABORT_FILE)
+        end
+    end
+end
+
+local function isAborted()
+    if Menu.aborted then return true end
+    if isfile and readfile and isfile(ABORT_FILE) then
+        local ok, txt = pcall(readfile, ABORT_FILE)
+        if ok and tostring(txt):match("^%s*1") then
+            Menu.aborted = true
+            return true
+        end
+    end
+    return false
+end
+
+local function clearPersistedFiles()
+    if delfile and isfile then
+        for _, f in ipairs({ QUEUE_FILE, STATE_FILE }) do
+            if isfile(f) then pcall(delfile, f) end
+        end
+    end
+end
+
+Menu.abort = function(reason)
+    setAbortFlag(true)
+    clearPersistedFiles()
+    if Menu.setStatus then
+        Menu.setStatus("Aborted (" .. (reason or "P") .. ") — rejoin cancelled", Color3.fromRGB(235, 95, 105))
+    end
+    warn("[ItemMenu] Aborted:", reason or "P")
+end
+
+local LAUNCH = [===[
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
+local UIS = game:GetService("UserInputService")
+
+local QUEUE_FILE = "dupe_queue.json"
+local STATE_FILE = "dupe_state.json"
+local ABORT_FILE = "dupe_abort.flag"
+local SCRIPT_FILE = "dupe.lua"
+
+local argPhase, argQueued = ...
+local aborted = false
+
+local function checkAbort()
+    if aborted then return true end
+    if getgenv().ItemMenu and getgenv().ItemMenu.aborted then
+        aborted = true
+        return true
+    end
+    if isfile and readfile and isfile(ABORT_FILE) then
+        local ok, txt = pcall(readfile, ABORT_FILE)
+        if ok and tostring(txt):match("^%s*1") then
+            aborted = true
+            return true
+        end
+    end
+    return false
+end
+
+local function readJson(file)
+    if not (isfile and readfile and isfile(file)) then return nil end
+    local ok, data = pcall(function() return HttpService:JSONDecode(readfile(file)) end)
+    return ok and type(data) == "table" and data or nil
+end
+
+local function writeJson(file, data)
+    if writefile then pcall(writefile, file, HttpService:JSONEncode(data)) end
+end
+
+local function clearFiles()
+    if delfile and isfile then
+        for _, f in ipairs({ QUEUE_FILE, STATE_FILE }) do
+            if isfile(f) then pcall(delfile, f) end
+        end
+    end
+end
+
+local abortConn = UIS.InputBegan:Connect(function(input, typing)
+    if not typing and input.KeyCode == Enum.KeyCode.P then
+        aborted = true
+        if getgenv().ItemMenu then getgenv().ItemMenu.aborted = true end
+        if writefile then pcall(writefile, ABORT_FILE, "1") end
+        clearFiles()
+        print("[ItemMenu] Aborted via P — stopping rejoin")
+    end
+end)
+
+local function armNextTeleport(nextPhase)
+    if checkAbort() or not queue_on_teleport then return end
+    local payload = string.format([[
+        local HttpService = game:GetService("HttpService")
+        local phase = %q
+        if isfile and readfile and isfile(%q) then
+            local ok, st = pcall(function() return HttpService:JSONDecode(readfile(%q)) end)
+            if ok and type(st) == "table" and st.active and st.phase then
+                phase = st.phase
+            end
+        end
+        if isfile and readfile and isfile(%q) then
+            local fn = loadstring(readfile(%q))
+            if fn then task.spawn(fn, phase, true) end
+        end
+    ]], nextPhase, STATE_FILE, STATE_FILE, SCRIPT_FILE, SCRIPT_FILE)
+    pcall(queue_on_teleport, payload)
+end
+
+local function safeTeleport(plr, delaySec)
+    task.spawn(function()
+        local elapsed = 0
+        local waitFor = delaySec or 1
+        while elapsed < waitFor do
+            if checkAbort() then return end
+            task.wait(0.1)
+            elapsed += 0.1
+        end
+        if checkAbort() then return end
+        TeleportService:Teleport(game.PlaceId, plr)
+    end)
+end
+
+if checkAbort() then
+    if abortConn then abortConn:Disconnect() end
+    return
+end
+
+local queueData = readJson(QUEUE_FILE)
+local stateData = readJson(STATE_FILE)
+
+local target = "__ITEM__"
+local targetamount = __AMOUNT__
+local phase = argPhase or (stateData and stateData.phase) or "merge"
+
+if queueData and type(queueData.items) == "table" and #queueData.items > 0 then
+    local idx = math.clamp(tonumber(stateData and stateData.index or queueData.index) or 1, 1, #queueData.items)
+    queueData.index = idx
+    local entry = queueData.items[idx]
+    if entry and entry.item then
+        target = tostring(entry.item)
+        targetamount = math.max(1, math.floor(tonumber(entry.amount) or 48))
+    end
+end
+
+while not game:IsLoaded() do
+    if checkAbort() then return end
+    task.wait(0.2)
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local playersFolder
+repeat
+    if checkAbort() then return end
+    task.wait(0.2)
+    playersFolder = ReplicatedStorage:FindFirstChild("Players")
+until playersFolder
+
+local localplayer = Players.LocalPlayer
+while not localplayer do
+    if checkAbort() then return end
+    task.wait(0.2)
+    localplayer = Players.LocalPlayer
+end
+
+local player
+local refreshed = false
+local start = os.clock()
+while true do
+    if checkAbort() then return end
+    task.wait(0.2)
+    localplayer = Players.LocalPlayer
+    local p = localplayer and playersFolder:FindFirstChild(localplayer.Name)
+    local ds = p and p:FindFirstChild("Status") and p.Status:FindFirstChild("DataStore")
+    if p then
+        if (player and p ~= player) or (ds and ds:GetAttribute("TryingToLeave")) then refreshed = true end
+        player = p
+        if refreshed and ds and ds:GetAttribute("AllDataStoresLoaded") and not ds:GetAttribute("TryingToLeave") then break end
+    else
+        if player then refreshed = true end
+        player = nil
+    end
+    if os.clock() - start > (argQueued and 60 or 15) then
+        repeat
+            if checkAbort() then return end
+            task.wait(0.2)
+            localplayer = Players.LocalPlayer
+            player = localplayer and playersFolder:FindFirstChild(localplayer.Name)
+        until player and player:FindFirstChild("Status") and player.Status:FindFirstChild("DataStore")
+            and player.Status.DataStore:GetAttribute("AllDataStoresLoaded")
+            and not player.Status.DataStore:GetAttribute("TryingToLeave")
+        break
+    end
+end
+
+local datastore = player.Status.DataStore
+local inventory = player:WaitForChild("Inventory")
+local vault = player:WaitForChild("VaultStorage"):WaitForChild("Inventory")
+local remotes = ReplicatedStorage:WaitForChild("Remotes")
+local inventorymove = remotes:WaitForChild("InventoryMove")
+local vendor = remotes:WaitForChild("Vendor")
+
+local itemsList = ReplicatedStorage:FindFirstChild("ItemsList")
+local itemNode = itemsList and itemsList:FindFirstChild(target)
+local itemprops = itemNode and itemNode:FindFirstChild("ItemProperties")
+local stacksize = itemprops and tonumber(itemprops:GetAttribute("StackSize"))
+task.wait(0.5)
+
+local function countTotal()
+    local total = 0
+    for _, d in pairs(inventory:GetDescendants()) do
+        if d.Name == target then total += tonumber(d:GetAttribute("Amount")) or 1 end
+    end
+    for _, c in pairs(vault:GetChildren()) do
+        if c.Name == target then total += tonumber(c:GetAttribute("Amount")) or 1 end
+    end
+    return total
+end
+
+local function persistState(idx, nextPhase, active)
+    writeJson(STATE_FILE, {
+        index = idx,
+        item = target,
+        amount = targetamount,
+        phase = nextPhase,
+        active = active,
+    })
+    if queueData then
+        queueData.index = idx
+        writeJson(QUEUE_FILE, queueData)
+    end
+end
+
+local function advanceOrFinish(nextphase)
+    if checkAbort() then return end
+
+    if queueData and type(queueData.items) == "table" and #queueData.items > 0 then
+        local idx = tonumber(queueData.index) or 1
+        if nextphase == "done" then
+            idx += 1
+            if idx > #queueData.items then
+                clearFiles()
+                print("[ItemMenu] All queued items complete")
+                return
+            end
+            persistState(idx, "merge", true)
+            armNextTeleport("merge")
+            safeTeleport(localplayer, 0.9)
+            return
+        end
+
+        persistState(idx, nextphase, true)
+        armNextTeleport(nextphase)
+        safeTeleport(localplayer, 1)
+        return
+    end
+
+    if nextphase == "done" then
+        clearFiles()
+        print("[ItemMenu] Done:", target)
+        return
+    end
+    writeJson(STATE_FILE, { index = 1, item = target, amount = targetamount, phase = nextphase, active = true })
+    armNextTeleport(nextphase)
+    safeTeleport(localplayer, 1)
+end
+
+if phase == "merge" then
+    local moved = 0
+    while true do
+        if checkAbort() then return end
+        local vitem = vault:FindFirstChild(target)
+        if not vitem then break end
+        local vamt = tonumber(vitem:GetAttribute("Amount")) or 0
+        local placed = false
+        if stacksize and vamt > 0 then
+            for _, f in pairs(inventory:GetDescendants()) do
+                if f.Name == "Inventory" and f.Parent.Name ~= "Bandoiler" then
+                    for _, item in pairs(f:GetChildren()) do
+                        if item.Name == target and (tonumber(item:GetAttribute("Amount")) or 0) + vamt <= stacksize then
+                            local fromfolder, fromslot = vitem.Parent, vitem:GetAttribute("Slot")
+                            local tofolder, toslot = item.Parent, item:GetAttribute("Slot")
+                            inventorymove:FireServer(fromslot, toslot, fromfolder, tofolder)
+                            repeat task.wait(0.05) until checkAbort() or vitem.Parent ~= fromfolder or (tonumber(vitem:GetAttribute("Amount")) or 0) <= 0
+                            if checkAbort() then return end
+                            moved += vamt
+                            placed = true
+                            break
+                        end
+                    end
+                end
+                if placed then break end
+            end
+        end
+        if not placed then
+            local folder, slot
+            for _, f in pairs(inventory:GetDescendants()) do
+                if f.Name == "Inventory" and f.Parent.Name ~= "Bandoiler" then
+                    local cap, prefix = 0
+                    for k, v in pairs(f:GetAttributes()) do
+                        if type(v) == "number" then cap, prefix = v, k break end
+                    end
+                    local used = {}
+                    for _, c in pairs(f:GetChildren()) do used[c:GetAttribute("Slot")] = true end
+                    for i = 1, cap do
+                        if not used[prefix .. i] then folder, slot = f, prefix .. i break end
+                    end
+                    if slot then break end
+                end
+            end
+            if not slot then
+                warn("[ItemMenu] Inventory full while merging", target)
+                return
+            end
+            local fromfolder, fromslot = vitem.Parent, vitem:GetAttribute("Slot")
+            inventorymove:FireServer(fromslot, slot, fromfolder, folder)
+            repeat task.wait(0.05) until checkAbort() or (vitem.Parent == folder and vitem:GetAttribute("Slot") == slot)
+            if checkAbort() then return end
+            moved += vamt > 0 and vamt or 1
+        end
+    end
+    print("merged", moved, target)
+
+    local total = countTotal()
+    print("total", total)
+    if targetamount > 0 and total >= targetamount then
+        print("done")
+        advanceOrFinish("done")
+        return
+    end
+end
+
+local folders = {}
+for _, d in pairs(inventory:GetDescendants()) do
+    if d.Name == "Inventory" then folders[#folders + 1] = d end
+end
+local root, first
+for _, f in pairs(folders) do
+    if f.Parent.Name ~= "Bandoiler" or f.Parent.Parent == inventory then
+        for _, c in pairs(f:GetChildren()) do
+            if c.Name == "Bandoiler" then
+                local sub = c:FindFirstChild("Inventory")
+                if sub and sub:FindFirstChild("Bandoiler") then root = c break end
+                first = first or c
+            end
+        end
+        if root then break end
+    end
+end
+local node = root or first
+local depth, chainset, lastnode, loose = 0, {}, nil, {}
+while node do
+    depth += 1
+    chainset[node] = true
+    lastnode = node
+    local sub = node:FindFirstChild("Inventory")
+    node = sub and sub:FindFirstChild("Bandoiler")
+end
+for _, f in pairs(folders) do
+    for _, c in pairs(f:GetChildren()) do
+        local sub = c:FindFirstChild("Inventory")
+        if c.Name == "Bandoiler" and not chainset[c] and sub and #sub:GetChildren() == 0 then loose[#loose + 1] = c end
+    end
+end
+print("setup", depth, #loose)
+
+while depth < 70 or #loose < 5 do
+    if checkAbort() then return end
+    local item
+    if depth < 70 and #loose > 0 then
+        item = table.remove(loose, 1)
+    else
+        local before = {}
+        for _, d in pairs(inventory:GetDescendants()) do
+            if d.Name == "Bandoiler" then before[d] = true end
+        end
+        vendor:InvokeServer({ Vendor = workspace:FindFirstChild("Blaze", true), Action = "Selling", ItemName = "Bandoiler" })
+        local t = os.clock()
+        repeat
+            task.wait(0.05)
+            for _, d in pairs(inventory:GetDescendants()) do
+                if d.Name == "Bandoiler" and not before[d] then item = d break end
+            end
+        until item or os.clock() - t > 2 or checkAbort()
+        if checkAbort() or not item then return end
+    end
+    if depth < 70 then
+        if lastnode then
+            local folder = lastnode:FindFirstChild("Inventory")
+            inventorymove:FireServer(item:GetAttribute("Slot"), "ChestRig1", item.Parent, folder)
+            repeat task.wait(0.05) until checkAbort() or (item.Parent == folder and item:GetAttribute("Slot") == "ChestRig1")
+            if checkAbort() then return end
+        end
+        lastnode = item
+        depth += 1
+    else
+        loose[#loose + 1] = item
+    end
+end
+
+local nextphase = "deposit"
+if phase == "deposit" then
+    local total = countTotal()
+    local need = targetamount > 0 and math.max(0, targetamount - total) or nil
+    local moved = 0
+
+    for _, f in pairs(inventory:GetDescendants()) do
+        if f.Name == "Inventory" then
+            for _, item in pairs(f:GetChildren()) do
+                if checkAbort() then return end
+                if item.Name == target and (not need or moved < need) then
+                    local cap, prefix = 0
+                    for k, v in pairs(vault:GetAttributes()) do
+                        if type(v) == "number" then cap, prefix = v, k break end
+                    end
+                    local used = {}
+                    for _, c in pairs(vault:GetChildren()) do used[c:GetAttribute("Slot")] = true end
+                    local slot
+                    for i = 1, cap do
+                        if not used[prefix .. i] then slot = prefix .. i break end
+                    end
+                    if not slot then
+                        warn("[ItemMenu] Vault full while depositing", target)
+                        return
+                    end
+                    local amt = tonumber(item:GetAttribute("Amount")) or 0
+                    if stacksize and amt > 0 then
+                        local moveamt = need and math.min(amt, need - moved) or amt
+                        if moveamt < amt then
+                            inventorymove:FireServer(item:GetAttribute("Slot"), slot, item.Parent, vault, moveamt)
+                            repeat task.wait(0.05) until checkAbort() or ((tonumber(item:GetAttribute("Amount")) or 0) <= amt - moveamt)
+                        else
+                            inventorymove:FireServer(item:GetAttribute("Slot"), slot, item.Parent, vault)
+                            repeat task.wait(0.05) until checkAbort() or (item.Parent == vault and item:GetAttribute("Slot") == slot)
+                        end
+                        if checkAbort() then return end
+                        moved += moveamt
+                    else
+                        inventorymove:FireServer(item:GetAttribute("Slot"), slot, item.Parent, vault)
+                        repeat task.wait(0.05) until checkAbort() or (item.Parent == vault and item:GetAttribute("Slot") == slot)
+                        if checkAbort() then return end
+                        moved += amt > 0 and amt or 1
+                    end
+                end
+            end
+        end
+    end
+    print("deposited", moved, target)
+
+    for i = 1, 5 do
+        if checkAbort() then return end
+        local folder = lastnode:FindFirstChild("Inventory")
+        inventorymove:FireServer(loose[i]:GetAttribute("Slot"), "ChestRig1", loose[i].Parent, folder)
+        repeat task.wait(0.05) until checkAbort() or (loose[i].Parent == folder and loose[i]:GetAttribute("Slot") == "ChestRig1")
+        if checkAbort() then return end
+        lastnode = loose[i]
+    end
+
+    nextphase = "merge"
+end
+
+advanceOrFinish(nextphase)
+]===]
+Menu.LAUNCH = LAUNCH
+
+Menu.items = {
+    "12gaAP", "12gaBuckshot", "12gaFlechette", "12gaSlug", "20Rnd556", "20rndFAL", "20rndScar",
+    "30rndFAL", "338AP", "338T", "45AP", "45Tracer", "556x45AP", "556x45Tracer", "6B2", "6B23",
+    "6B27", "6B43", "6B47", "6B5", "6B5Liquidator", "762x25AP", "762x25MAG", "762x25Rnd71Mag",
+    "762x25TTMAG", "762x25Tracer", "762x39AP", "762x39ImprMAG", "762x39MAG", "762x39Rnd75Mag",
+    "762x39Tracer", "762x51AP", "762x51Tracer", "762x54AP", "762x54Rnd10Mag", "762x54Rnd20Mag",
+    "762x54Tracer", "9x18AP", "9x18MakarovDrumMag", "9x18MakarovMAG", "9x18Tracer", "9x18Z",
+    "9x18vzDrumMag", "9x18vzMag", "9x19AP", "9x19MP443MAG", "9x19MP5DrumMAG", "9x19MP5MAG",
+    "9x19Tracer", "9x39AP", "9x39Mag", "9x39Rnd30Mag", "9x39Z", "AA2", "AABattery", "ACOG", "ADAR15",
+    "AFG", "AI2", "AI4", "AKM", "AKMN", "ATCKey", "AirfieldTunnelsKey", "Altyn", "AltynVisor",
+    "AmmoBoxPKM100rnd", "AnarchyTomahawk", "AntonPlush", "Apartment13Key", "Apartment21Key",
+    "AramidFabric", "AsVal", "Attak5", "B05Key", "Balaclava", "Bandage", "Bandoiler", "Barricade",
+    "Beans", "BloxyCola", "BlueCard", "Bolts", "ButterflyKnife", "ButterflyKnifeZenith", "CFan",
+    "CPU", "CamoPants", "CamoShirt", "CandyCane", "CatToken", "CatfrogSoda", "Checkerboard",
+    "ChocolateBar", "CitySubstationtKey", "CivilianPants", "CivilianShirt", "Cologne", "CombatGloves",
+    "ConcealedVest", "CondensedMilk", "CopperCoil", "CottonFabric", "CraneKey", "Cutlass", "DAGR",
+    "DV2", "DefaultFrontMosin", "DefaultStockMosin", "Defib", "DeniCard", "DormA211Key",
+    "DormB203Key", "DozerArmor", "DozerPlush", "DuctTape", "Dumplings", "ELCAN", "EVACKey",
+    "EnzoPlush", "EstonianBorderMap", "F1", "FAL", "FactoryGarageKey", "FastMT", "FastVisor",
+    "FlareGun", "FlashHiderAKM", "FlashHiderFAL", "FlashHiderKAC", "FlashHiderM4", "FlashHiderSVD",
+    "Flashlight", "FlatScrewdriver", "FlipKnifeShark", "Football", "FrigateKey", "FrontADAR",
+    "FrontAKMN", "FrontAsVal", "FrontFAL", "FrontIZh12", "FrontIZh81", "FrontM4", "FrontMK12",
+    "FrontPKM", "FrontRomanianAKMN", "FrontSKS", "FrontSVD", "FrontSaiga", "FrontTOZ87",
+    "FrontTimberwolf", "FrostedTart", "FuelingStationKey", "Fuze", "GP5", "GP5Filter", "GP7", "GPU",
+    "GallerySecurityKey", "GhillieHood", "GhillieLegs", "GhillieTorso", "GiftTier1", "GiftTier2",
+    "GiftTier3", "Gold50g", "GoldSkull", "GoldWatch", "GoldenDV2", "GoldenMakarov", "GoldenTicket",
+    "GorkaPants", "GorkaShirt", "Greatsword", "GrenadeTrap", "Groza", "GrozaMagazine", "GrozaXMAS",
+    "Gunpowder", "HDD", "HSPV", "HalloweenKnife", "Hammer", "HandWraps", "HandleAKMN", "HandleAsVal",
+    "HandleFAL", "HandleM4", "HandleRK3AKMN", "HeadMount", "HoloSight", "HydroBasementKey", "IFAK",
+    "IOTV4", "IZh12", "IZh81", "IceAxe", "IceDagger", "Immunster", "ImmunsterReactor",
+    "ImmunsterWinter", "ImprFrontAKM", "ImprHandleAKM", "ImprStockAKM", "InflatedCrown", "JPC",
+    "Jerky", "KACSuppressor", "Karambit", "KevCola", "KeyChain", "KneePads", "Kukri", "Kulon", "LPVO",
+    "LaserPointer", "LegArmor", "LightBulb", "Lighter", "LighthouseKey", "LinenFabric", "Longsword",
+    "LowCutVisor", "Lvl4Plate", "Lynx", "M4", "M84", "M9Fade", "M9XR7", "MK23", "MK23ExtMag", "MON50",
+    "MP443", "MP5SD", "MPCB", "MPSU", "Mag556", "Mag556Rnd100", "MagR700", "MagTFZ98", "MagTOZ106",
+    "Makarov", "Map", "MaskaVisor", "MatchBox", "Matryoshka", "MaxEnergy", "MetalChunks",
+    "MikeShades", "Mosin", "MotorcycleHelmet", "MotorcycleHelmetVisor", "MuzzleBrakeAKM",
+    "MuzzleGripGroza", "MuzzleGripGrozaXMAS", "NaCl", "NagantRevolver", "Nails", "Nuts", "OKP7",
+    "ONV9", "OilCan", "OilCanSuppressor", "OrangeCard", "PBS1", "PDA", "PEQ15", "PG7",
+    "PH2Screwdriver", "PKM", "PMAG10rnd", "PMN2", "PN6K5", "PPSH41", "PSO1", "PSU", "Pantsir3",
+    "Pathfinder", "PistolMuzzleBrake", "Planks", "PlasmaNinjato", "Pokushanka", "PolymerStockAKMN",
+    "PolymerStockFAL", "PoolKey", "PortableConsole", "PuScope", "QuadNVG", "R700", "RAM", "RGD5",
+    "RGO", "RK2", "RK6", "RPG7", "Radio", "Rags", "RealGoldenDV2", "Reapir", "RedCard", "RepairKit",
+    "ResKola", "RipstopFabric", "Rubles", "SKS", "SOCOM556", "SPSh44", "SRO", "SSD", "SSH68", "SVD",
+    "Saiga12", "SaigaMag20rnd", "SaigaMag5rnd", "Sandbag", "SantaHat", "ScarH", "ScavKingHelmet",
+    "ScavKingVest", "Scope6X", "Scythe", "SerumGreen", "SerumPurple", "SerumRed", "SerumYellow",
+    "SewnMask", "Smartphone", "Smersh", "SniperScope", "Snowball", "Soap", "SolterStatue",
+    "SpecopsBackpack", "SteelPipe", "StockA5", "StockADAR", "StockAKMN", "StockAsVal", "StockFAL",
+    "StockIZh12", "StockIZh81", "StockM4", "StockMK12", "StockMP5", "StockPKM", "StockPPSH41",
+    "StockPT1AKMN", "StockSKS", "StockSVD", "StockTOZ87", "StockVSS", "StubbyGrip", "SummerPants",
+    "SummerShirt", "SuperGlue", "SwampKey", "T12W", "T1Sight", "TFZ0", "TFZ98S", "TORS", "TOZ106",
+    "TOZ87", "TT33", "TacticalFrontAKMN", "TacticalFrontFAL", "TacticalFrontHarpoonSVD",
+    "TacticalFrontSKS", "TacticalFrontSVD", "TacticalStockHarpoonSVD", "TacticalStockSKS",
+    "TacticalStockSVD", "TankCap", "Teapot", "ThermalModule", "TimberWolfSuppressor", "TitanShield",
+    "Tortilla", "UH1", "UNOHelmet", "UNOVest", "VZ61", "VampHPants", "VampHShirt", "Villa1Key",
+    "VillageKey", "WantedCombatPoster", "WastelandBackpack", "WastelandPants", "WastelandShirt",
+    "WaterBottle", "WeaponParts", "WeddingRing", "WhisperPlush", "WoundDressing", "Wrench", "ZSh",
+    "ZShVisor",
+}
+
+local function getCategory(name)
+    if name:find("Key") or name:find("Card") or name:find("Map") then return "Keys" end
+    if name:find("Mag") or name:find("MAG") or name:find("Rnd") or name:find("ga") or name:find("x%d") or name:find("Ammo") or name:find("Gunpowder") then return "Ammo/Mags" end
+    if name:find("Scope") or name:find("Sight") or name:find("NVG") or name:find("ONV") or name:find("Thermal") or name:find("Laser") or name:find("Suppressor") or name:find("Grip") or name:find("Front") or name:find("Stock") or name:find("Handle") or name:find("FlashHider") or name:find("Muzzle") or name:find("Mount") then return "Attachments" end
+    if name:find("Helmet") or name:find("Visor") or name:find("Vest") or name:find("Armor") or name:find("Plate") or name:find("Backpack") or name:find("Pants") or name:find("Shirt") or name:find("Mask") or name:find("Gloves") or name:find("KneePads") or name:find("Rig") or name:find("Bandoiler") or name:find("Ghillie") or name:find("Smersh") or name:find("JPC") or name:find("Altyn") or name:find("FastMT") or name:find("SSH68") or name:find("ZSh") then return "Gear" end
+    if name:find("Bandage") or name:find("IFAK") or name:find("AI2") or name:find("AI4") or name:find("Defib") or name:find("Serum") or name:find("Wound") or name:find("Repair") or name:find("Reapir") then return "Meds/Repair" end
+    return "Other"
+end
+
+local function norm(s)
+    return (s:lower():gsub("[^%w]", ""))
+end
+
+local function words(name)
+    local s = name:gsub("(%l)(%u)", "%1 %2"):gsub("(%u)(%u%l)", "%1 %2"):gsub("(%a)(%d)", "%1 %2"):gsub("(%d)(%a)", "%1 %2")
+    local out = {}
+    for w in s:lower():gmatch("%w+") do out[#out + 1] = w end
+    return out
+end
+
+local function lev(a, b)
+    local la, lb = #a, #b
+    if la == 0 then return lb end
+    if lb == 0 then return la end
+    local prev = {}
+    for j = 0, lb do prev[j] = j end
+    for i = 1, la do
+        local cur = { [0] = i }
+        local ca = a:sub(i, i)
+        for j = 1, lb do
+            local cost = (ca == b:sub(j, j)) and 0 or 1
+            cur[j] = math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+        end
+        prev = cur
+    end
+    return prev[lb]
+end
+
+local cache = {}
+local function info(name)
+    local c = cache[name]
+    if not c then
+        c = { n = name:lower(), nn = norm(name), w = words(name), cat = getCategory(name) }
+        cache[name] = c
+    end
+    return c
+end
+
+local function score(q, qn, qw, name)
+    local c = info(name)
+    local nn = c.nn
+    if c.n == q or nn == qn then return 1000 end
+    if nn:sub(1, #qn) == qn then return 800 - #nn end
+    for _, w in ipairs(c.w) do
+        if w:sub(1, #qn) == qn then return 650 - #nn end
+    end
+    local at = nn:find(qn, 1, true)
+    if at then return 400 - at - #nn * 0.01 end
+    if #qw > 1 then
+        local all = true
+        for _, w in ipairs(qw) do
+            if not nn:find(w, 1, true) then all = false break end
+        end
+        if all then return 300 - #nn * 0.01 end
+    end
+    local i, gaps, last = 1, 0, 0
+    for k = 1, #nn do
+        if nn:sub(k, k) == qn:sub(i, i) then
+            if last > 0 then gaps = gaps + (k - last - 1) end
+            last = k
+            i = i + 1
+            if i > #qn then break end
+        end
+    end
+    if i > #qn and gaps <= #qn then return 200 - gaps - #nn * 0.01 end
+    if #qn >= 3 then
+        local best = lev(qn, nn:sub(1, #qn))
+        for _, w in ipairs(c.w) do
+            local d = lev(qn, w:sub(1, #qn))
+            if d < best then best = d end
+        end
+        if best <= math.floor(#qn / 3) + 1 then return 100 - best * 10 end
+    end
+    return nil
+end
+
+function Menu.rank(query, items, limit, category)
+    local q = query:lower():match("^%s*(.-)%s*$")
+    local qn = norm(q)
+    local pool = {}
+    for _, name in ipairs(items) do
+        local c = info(name)
+        if not category or category == "All" or c.cat == category then
+            pool[#pool + 1] = name
+        end
+    end
+    if qn == "" then
+        local out = {}
+        for i = 1, math.min(limit or #pool, #pool) do out[i] = pool[i] end
+        return out
+    end
+    local qw = {}
+    for w in q:gmatch("%w+") do qw[#qw + 1] = w end
+    local scored = {}
+    for _, name in ipairs(pool) do
+        local s = score(q, qn, qw, name)
+        if s then scored[#scored + 1] = { name = name, s = s } end
+    end
+    table.sort(scored, function(a, b)
+        if a.s ~= b.s then return a.s > b.s end
+        return a.name < b.name
+    end)
+    local out = {}
+    for k = 1, math.min(limit or #scored, #scored) do out[k] = scored[k].name end
+    return out
+end
+
+local function writeLaunch(item, amount)
+    local s = LAUNCH
+        :gsub("__ITEM__", function() return item end)
+        :gsub("__AMOUNT__", function() return tostring(math.max(1, math.floor(tonumber(amount) or 48))) end)
+    if writefile then pcall(writefile, SCRIPT_FILE, s) end
+    return s
+end
+
+Menu.onStart = function(item, amount)
+    setAbortFlag(false)
+    local s = writeLaunch(item, amount)
+    if writefile then
+        local HttpService = game:GetService("HttpService")
+        pcall(writefile, STATE_FILE, HttpService:JSONEncode({
+            index = 1, item = item, amount = amount, phase = "merge", active = true
+        }))
+    end
+    local fn, err = loadstring(s)
+    if fn then task.spawn(fn, "merge", false) else warn("[ItemMenu] load error:", err) end
+end
+
+Menu.onStartQueue = function(entries)
+    if #entries == 0 then return end
+    setAbortFlag(false)
+    local HttpService = game:GetService("HttpService")
+    if writefile then
+        pcall(writefile, QUEUE_FILE, HttpService:JSONEncode({ index = 1, items = entries }))
+        pcall(writefile, STATE_FILE, HttpService:JSONEncode({
+            index = 1, item = entries[1].item, amount = entries[1].amount, phase = "merge", active = true
+        }))
+    end
+    local first = entries[1]
+    Menu.onStart(first.item, first.amount)
+end
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+Menu.toggleKey = Menu.toggleKey or Enum.KeyCode.RightShift
+
+local parent = (gethui and gethui()) or Players.LocalPlayer:WaitForChild("PlayerGui")
+local old = parent:FindFirstChild("ItemMenu")
+if old then old:Destroy() end
+
+local BG = Color3.fromRGB(16, 17, 22)
+local GLASS = Color3.fromRGB(24, 26, 34)
+local ROW_BG = Color3.fromRGB(31, 34, 45)
+local ROW_SEL = Color3.fromRGB(54, 44, 98)
+local ACC = Color3.fromRGB(122, 92, 232)
+local STROKE = Color3.fromRGB(220, 225, 245)
+local TXT = Color3.fromRGB(238, 240, 248)
+local DIM = Color3.fromRGB(142, 148, 168)
+local ERR = Color3.fromRGB(235, 95, 105)
+local OK = Color3.fromRGB(105, 215, 165)
+
+local function make(class, props, kids)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    for _, c in ipairs(kids or {}) do c.Parent = o end
+    return o
+end
+local function round(r) return make("UICorner", { CornerRadius = UDim.new(0, r or 8) }) end
+local function stroke(thick, transp, col)
+    return make("UIStroke", { Thickness = thick or 1, Transparency = transp or 0.82, Color = col or STROKE })
+end
+
+local gui = make("ScreenGui", { Name = "ItemMenu", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling })
+
+local win = make("Frame", {
+    Size = UDim2.fromOffset(500, 440),
+    Position = UDim2.fromOffset(110, 90),
+    BackgroundColor3 = BG,
+    BackgroundTransparency = 0.08,
+    BorderSizePixel = 0,
+    Parent = gui,
+}, { round(12), stroke(1, 0.78) })
+
+local topbar = make("Frame", {
+    Size = UDim2.new(1, 0, 0, 38),
+    BackgroundColor3 = GLASS,
+    BackgroundTransparency = 0.15,
+    BorderSizePixel = 0,
+    Active = true,
+    Parent = win,
+}, { round(12), stroke(1, 0.88) })
+
+make("TextLabel", {
+    Size = UDim2.new(1, -140, 1, 0),
+    Position = UDim2.fromOffset(14, 0),
+    BackgroundTransparency = 1,
+    Text = "ITEM MENU  ·  P TO ABORT",
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    TextColor3 = TXT,
+    Parent = topbar,
+})
+
+local countBadge = make("TextLabel", {
+    Size = UDim2.fromOffset(82, 22),
+    Position = UDim2.new(1, -120, 0.5, -11),
+    BackgroundColor3 = ROW_BG,
+    BorderSizePixel = 0,
+    Text = "0 selected",
+    Font = Enum.Font.GothamMedium,
+    TextSize = 11,
+    TextColor3 = DIM,
+    Parent = topbar,
+}, { round(6), stroke(1, 0.85) })
+
+local minBtn = make("TextButton", {
+    Size = UDim2.fromOffset(26, 22),
+    Position = UDim2.new(1, -34, 0.5, -11),
+    BackgroundColor3 = ROW_BG,
+    BorderSizePixel = 0,
+    Text = "–",
+    Font = Enum.Font.GothamBold,
+    TextSize = 14,
+    TextColor3 = TXT,
+    Parent = topbar,
+}, { round(6), stroke(1, 0.85) })
+
+local body = make("Frame", {
+    Size = UDim2.new(1, -20, 1, -48),
+    Position = UDim2.fromOffset(10, 44),
+    BackgroundTransparency = 1,
+    Parent = win,
+})
+
+local searchRow = make("Frame", {
+    Size = UDim2.new(1, 0, 0, 34),
+    BackgroundTransparency = 1,
+    Parent = body,
+})
+
+local searchBox = make("TextBox", {
+    Size = UDim2.new(1, -162, 1, 0),
+    BackgroundColor3 = GLASS,
+    BorderSizePixel = 0,
+    PlaceholderText = "Fuzzy search (akm, key, 762, gorka)...",
+    PlaceholderColor3 = DIM,
+    Text = "",
+    ClearTextOnFocus = false,
+    Font = Enum.Font.Gotham,
+    TextSize = 12,
+    TextColor3 = TXT,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Parent = searchRow,
+}, { round(8), stroke(1, 0.84), make("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 24) }) })
+
+local clearSearch = make("TextButton", {
+    Size = UDim2.fromOffset(20, 20),
+    Position = UDim2.new(1, -184, 0.5, -10),
+    BackgroundTransparency = 1,
+    Text = "×",
+    Font = Enum.Font.GothamBold,
+    TextSize = 15,
+    TextColor3 = DIM,
+    Visible = false,
+    Parent = searchRow,
+})
+
+local defaultAmt = make("TextBox", {
+    Size = UDim2.fromOffset(84, 1, 0),
+    Position = UDim2.new(1, -154, 0, 0),
+    BackgroundColor3 = GLASS,
+    BorderSizePixel = 0,
+    PlaceholderText = "Qty 48",
+    PlaceholderColor3 = DIM,
+    Text = "48",
+    ClearTextOnFocus = false,
+    Font = Enum.Font.GothamMedium,
+    TextSize = 13,
+    TextColor3 = TXT,
+    Parent = searchRow,
+}, { round(8), stroke(1, 0.84) })
+defaultAmt:GetPropertyChangedSignal("Text"):Connect(function()
+    local f = defaultAmt.Text:gsub("%D", "")
+    if f ~= defaultAmt.Text then defaultAmt.Text = f end
+end)
+
+local applyAllBtn = make("TextButton", {
+    Size = UDim2.fromOffset(62, 1, 0),
+    Position = UDim2.new(1, -62, 0, 0),
+    BackgroundColor3 = ROW_BG,
+    BorderSizePixel = 0,
+    Text = "Apply",
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    TextColor3 = TXT,
+    Parent = searchRow,
+}, { round(8), stroke(1, 0.82) })
+
+local cats = { "All", "Keys", "Ammo/Mags", "Attachments", "Gear", "Meds/Repair", "Other" }
+local activeCat = "All"
+local catBar = make("Frame", {
+    Size = UDim2.new(1, 0, 0, 24),
+    Position = UDim2.fromOffset(0, 40),
+    BackgroundTransparency = 1,
+    Parent = body,
+}, {
+    make("UIListLayout", {
+        FillDirection = Enum.FillDirection.Horizontal,
+        Padding = UDim.new(0, 5),
+        VerticalAlignment = Enum.VerticalAlignment.Center,
+    })
+})
+
+local catButtons = {}
+local refreshList
+
+for _, cat in ipairs(cats) do
+    local b = make("TextButton", {
+        Size = UDim2.fromOffset(0, 22),
+        AutomaticSize = Enum.AutomaticSize.X,
+        BackgroundColor3 = cat == activeCat and ACC or GLASS,
+        BorderSizePixel = 0,
+        Text = cat,
+        Font = Enum.Font.GothamMedium,
+        TextSize = 11,
+        TextColor3 = cat == activeCat and TXT or DIM,
+        Parent = catBar,
+    }, { round(6), stroke(1, 0.85), make("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }) })
+    catButtons[cat] = b
+    b.MouseButton1Click:Connect(function()
+        activeCat = cat
+        for k, btn in pairs(catButtons) do
+            btn.BackgroundColor3 = (k == activeCat) and ACC or GLASS
+            btn.TextColor3 = (k == activeCat) and TXT or DIM
+        end
+        if refreshList then refreshList() end
+    end)
+end
+
+local panes = make("Frame", {
+    Size = UDim2.new(1, 0, 1, -134),
+    Position = UDim2.fromOffset(0, 70),
+    BackgroundTransparency = 1,
+    Parent = body,
+})
+
+local leftPane = make("ScrollingFrame", {
+    Size = UDim2.new(0.56, -4, 1, 0),
+    BackgroundColor3 = GLASS,
+    BackgroundTransparency = 0.25,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 4,
+    ScrollBarImageColor3 = ACC,
+    CanvasSize = UDim2.fromOffset(0, 0),
+    Parent = panes,
+}, {
+    round(8),
+    stroke(1, 0.86),
+    make("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }),
+    make("UIPadding", { PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6), PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6) }),
+})
+
+local rightCard = make("Frame", {
+    Size = UDim2.new(0.44, -4, 1, 0),
+    Position = UDim2.new(0.56, 8, 0, 0),
+    BackgroundColor3 = GLASS,
+    BackgroundTransparency = 0.25,
+    BorderSizePixel = 0,
+    Parent = panes,
+}, { round(8), stroke(1, 0.86) })
+
+local rightHead = make("Frame", {
+    Size = UDim2.new(1, 0, 0, 26),
+    BackgroundTransparency = 1,
+    Parent = rightCard,
+})
+make("TextLabel", {
+    Size = UDim2.new(1, -66, 1, 0),
+    Position = UDim2.fromOffset(8, 0),
+    BackgroundTransparency = 1,
+    Text = "Queue",
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Font = Enum.Font.GothamBold,
+    TextSize = 11,
+    TextColor3 = DIM,
+    Parent = rightHead,
+})
+local clearQueueBtn = make("TextButton", {
+    Size = UDim2.fromOffset(54, 18),
+    Position = UDim2.new(1, -60, 0.5, -9),
+    BackgroundColor3 = ROW_BG,
+    BorderSizePixel = 0,
+    Text = "Clear",
+    Font = Enum.Font.GothamMedium,
+    TextSize = 10,
+    TextColor3 = DIM,
+    Parent = rightHead,
+}, { round(5) })
+
+local rightList = make("ScrollingFrame", {
+    Size = UDim2.new(1, 0, 1, -26),
+    Position = UDim2.fromOffset(0, 26),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 3,
+    ScrollBarImageColor3 = ACC,
+    CanvasSize = UDim2.fromOffset(0, 0),
+    Parent = rightCard,
+}, {
+    make("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }),
+    make("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6) }),
+})
+
+local statusLbl = make("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 18),
+    Position = UDim2.new(0, 2, 1, -56),
+    BackgroundTransparency = 1,
+    Text = "Click items to toggle · edit amounts in Queue · press P to abort",
+    TextTruncate = Enum.TextTruncate.AtEnd,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Font = Enum.Font.Gotham,
+    TextSize = 11,
+    TextColor3 = DIM,
+    Parent = body,
+})
+Menu.setStatus = function(msg, col)
+    statusLbl.Text = msg
+    statusLbl.TextColor3 = col or DIM
+end
+
+local selectFilteredBtn = make("TextButton", {
+    Size = UDim2.new(0.28, -4, 0, 30),
+    Position = UDim2.new(0, 0, 1, -30),
+    BackgroundColor3 = ROW_BG,
+    BorderSizePixel = 0,
+    Text = "Select Shown",
+    Font = Enum.Font.GothamMedium,
+    TextSize = 12,
+    TextColor3 = TXT,
+    Parent = body,
+}, { round(8), stroke(1, 0.84) })
+
+local startBtn = make("TextButton", {
+    Size = UDim2.new(0.72, -4, 0, 30),
+    Position = UDim2.new(0.28, 4, 1, -30),
+    BackgroundColor3 = ACC,
+    BorderSizePixel = 0,
+    Text = "Start Queue",
+    Font = Enum.Font.GothamBold,
+    TextSize = 13,
+    TextColor3 = TXT,
+    Parent = body,
+}, { round(8) })
+
+local selectedOrder = {}
+local selectedMap = {}
+local shownItems = {}
+
+local function getDefaultAmount()
+    return math.max(1, math.floor(tonumber(defaultAmt.Text) or 48))
+end
+
+local function updateBadge()
+    local n = #selectedOrder
+    countBadge.Text = n .. (n == 1 and " selected" or " selected")
+    countBadge.TextColor3 = n > 0 and OK or DIM
+    startBtn.Text = n > 1 and ("Start Queue (" .. n .. ")") or (n == 1 and ("Start: " .. selectedOrder[1]) or "Start Queue")
+end
+
+local rebuildQueue
+
+local function toggleItem(name)
+    if selectedMap[name] then
+        selectedMap[name] = nil
+        for i, v in ipairs(selectedOrder) do
+            if v == name then table.remove(selectedOrder, i) break end
+        end
+    else
+        selectedMap[name] = getDefaultAmount()
+        selectedOrder[#selectedOrder + 1] = name
+    end
+    updateBadge()
+    refreshList()
+    rebuildQueue()
+end
+
+local function clearChildren(frame, keepClass)
+    for _, c in ipairs(frame:GetChildren()) do
+        if not c:IsA("UIListLayout") and not c:IsA("UIPadding") and not c:IsA("UICorner") and not c:IsA("UIStroke") then
+            if not keepClass or not c:IsA(keepClass) then c:Destroy() end
+        end
+    end
+end
+
+rebuildQueue = function()
+    clearChildren(rightList)
+    local totalY = 0
+    for idx, name in ipairs(selectedOrder) do
+        local row = make("Frame", {
+            Size = UDim2.new(1, 0, 0, 30),
+            LayoutOrder = idx,
+            BackgroundColor3 = ROW_SEL,
+            BackgroundTransparency = 0.25,
+            BorderSizePixel = 0,
+            Parent = rightList,
+        }, { round(6), stroke(1, 0.75, ACC) })
+
+        make("TextLabel", {
+            Size = UDim2.new(1, -92, 1, 0),
+            Position = UDim2.fromOffset(7, 0),
+            BackgroundTransparency = 1,
+            Text = name,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            Font = Enum.Font.GothamMedium,
+            TextSize = 11,
+            TextColor3 = TXT,
+            Parent = row,
+        })
+
+        local amtBox = make("TextBox", {
+            Size = UDim2.fromOffset(58, 22),
+            Position = UDim2.new(1, -86, 0.5, -11),
+            BackgroundColor3 = BG,
+            BorderSizePixel = 0,
+            Text = tostring(selectedMap[name] or 48),
+            Font = Enum.Font.GothamMedium,
+            TextSize = 12,
+            TextColor3 = TXT,
+            Parent = row,
+        }, { round(5), stroke(1, 0.8) })
+        amtBox.FocusLost:Connect(function()
+            local v = math.max(1, math.floor(tonumber(amtBox.Text:gsub("%D", "")) or getDefaultAmount()))
+            selectedMap[name] = v
+            amtBox.Text = tostring(v)
+        end)
+
+        local rem = make("TextButton", {
+            Size = UDim2.fromOffset(22, 22),
+            Position = UDim2.new(1, -24, 0.5, -11),
+            BackgroundTransparency = 1,
+            Text = "×",
+            Font = Enum.Font.GothamBold,
+            TextSize = 14,
+            TextColor3 = ERR,
+            Parent = row,
+        })
+        rem.MouseButton1Click:Connect(function() toggleItem(name) end)
+        totalY += 33
+    end
+    rightList.CanvasSize = UDim2.fromOffset(0, totalY + 6)
+end
+
+refreshList = function()
+    clearSearch.Visible = searchBox.Text ~= ""
+    shownItems = Menu.rank(searchBox.Text, Menu.items, 120, activeCat)
+    clearChildren(leftPane)
+    local totalY = 0
+    for i, name in ipairs(shownItems) do
+        local isSel = selectedMap[name] ~= nil
+        local c = info(name)
+        local row = make("TextButton", {
+            Size = UDim2.new(1, 0, 0, 26),
+            LayoutOrder = i,
+            BackgroundColor3 = isSel and ROW_SEL or ROW_BG,
+            BackgroundTransparency = isSel and 0.15 or 0.35,
+            BorderSizePixel = 0,
+            Text = "",
+            Parent = leftPane,
+        }, { round(6), stroke(1, isSel and 0.65 or 0.9, isSel and ACC or STROKE) })
+
+        make("TextLabel", {
+            Size = UDim2.fromOffset(18, 1, 0),
+            Position = UDim2.fromOffset(6, 0),
+            BackgroundTransparency = 1,
+            Text = isSel and "✓" or "",
+            Font = Enum.Font.GothamBold,
+            TextSize = 12,
+            TextColor3 = OK,
+            Parent = row,
+        })
+
+        make("TextLabel", {
+            Size = UDim2.new(1, -96, 1, 0),
+            Position = UDim2.fromOffset(24, 0),
+            BackgroundTransparency = 1,
+            Text = name,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+            Font = isSel and Enum.Font.GothamBold or Enum.Font.Gotham,
+            TextSize = 12,
+            TextColor3 = TXT,
+            Parent = row,
+        })
+
+        make("TextLabel", {
+            Size = UDim2.fromOffset(68, 18),
+            Position = UDim2.new(1, -72, 0.5, -9),
+            BackgroundColor3 = BG,
+            BackgroundTransparency = 0.4,
+            BorderSizePixel = 0,
+            Text = c.cat,
+            Font = Enum.Font.Gotham,
+            TextSize = 10,
+            TextColor3 = DIM,
+            Parent = row,
+        }, { round(4) })
+
+        row.MouseButton1Click:Connect(function() toggleItem(name) end)
+        totalY += 29
+    end
+    leftPane.CanvasSize = UDim2.fromOffset(0, totalY + 12)
+end
+
+clearSearch.MouseButton1Click:Connect(function()
+    searchBox.Text = ""
+    refreshList()
+end)
+searchBox:GetPropertyChangedSignal("Text"):Connect(refreshList)
+
+applyAllBtn.MouseButton1Click:Connect(function()
+    local v = getDefaultAmount()
+    for _, name in ipairs(selectedOrder) do selectedMap[name] = v end
+    rebuildQueue()
+    Menu.setStatus("Applied qty " .. v .. " to " .. #selectedOrder .. " items", OK)
+end)
+
+clearQueueBtn.MouseButton1Click:Connect(function()
+    clearTable(selectedOrder)
+    clearTable(selectedMap)
+    updateBadge()
+    rebuildQueue()
+    refreshList()
+end)
+
+selectFilteredBtn.MouseButton1Click:Connect(function()
+    local def = getDefaultAmount()
+    local added = 0
+    for _, name in ipairs(shownItems) do
+        if not selectedMap[name] then
+            selectedMap[name] = def
+            selectedOrder[#selectedOrder + 1] = name
+            added += 1
+        end
+    end
+    updateBadge()
+    rebuildQueue()
+    refreshList()
+    Menu.setStatus("Added " .. added .. " shown items", OK)
+end)
+
+startBtn.MouseButton1Click:Connect(function()
+    if #selectedOrder == 0 then
+        local hits = Menu.rank(searchBox.Text, Menu.items, 1, activeCat)
+        if hits[1] then
+            toggleItem(hits[1])
+        else
+            Menu.setStatus("Select at least one item first", ERR)
+            return
+        end
+    end
+    local entries = {}
+    for _, name in ipairs(selectedOrder) do
+        entries[#entries + 1] = { item = name, amount = selectedMap[name] or getDefaultAmount() }
+    end
+    Menu.setStatus("Starting queue (" .. #entries .. " items) — P to abort", OK)
+    local ok, err = pcall(Menu.onStartQueue, entries)
+    if not ok then
+        Menu.setStatus("Error: " .. tostring(err), ERR)
+    end
+end)
+
+local minimized = false
+local fullSize = win.Size
+minBtn.MouseButton1Click:Connect(function()
+    minimized = not minimized
+    body.Visible = not minimized
+    win.Size = minimized and UDim2.fromOffset(fullSize.X.Offset, 38) or fullSize
+    minBtn.Text = minimized and "+" or "–"
+end)
+
+local dragging, dragFrom, dragOrigin
+topbar.InputBegan:Connect(function(i)
+    if i.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging, dragFrom, dragOrigin = true, i.Position, win.Position
+    end
+end)
+UIS.InputChanged:Connect(function(i)
+    if dragging and i.UserInputType == Enum.UserInputType.MouseMovement then
+        local d = i.Position - dragFrom
+        win.Position = UDim2.fromOffset(dragOrigin.X.Offset + d.X, dragOrigin.Y.Offset + d.Y)
+    end
+end)
+UIS.InputEnded:Connect(function(i)
+    if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+end)
+UIS.InputBegan:Connect(function(i, typing)
+    if typing then return end
+    if i.KeyCode == Menu.toggleKey then
+        win.Visible = not win.Visible
+    elseif i.KeyCode == Menu.abortKey then
+        Menu.abort("P")
+    end
+end)
+
+updateBadge()
+refreshList()
+rebuildQueue()
+
+gui.Parent = parent
+Menu.gui = gui
+
+print("band-oiler")
